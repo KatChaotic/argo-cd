@@ -112,6 +112,8 @@ func (g *PluginGenerator) getPluginFromGenerator(ctx context.Context, appSetName
 func (g *PluginGenerator) generateParams(appSetGenerator *argoprojiov1alpha1.ApplicationSetGenerator, appSet *argoprojiov1alpha1.ApplicationSet, objectsFound []map[string]any, pluginParams argoprojiov1alpha1.PluginParameters, useGoTemplate bool) ([]map[string]any, error) {
 	res := []map[string]any{}
 
+	parameterPrefix := appSetGenerator.Plugin.ParameterPrefix
+
 	for _, objectFound := range objectsFound {
 		params := map[string]any{}
 
@@ -127,10 +129,20 @@ func (g *PluginGenerator) generateParams(appSetGenerator *argoprojiov1alpha1.App
 			}
 		}
 
-		params["generator"] = map[string]any{
+		generatorInfo := map[string]any{
 			"input": map[string]argoprojiov1alpha1.PluginParameters{
 				"parameters": pluginParams,
 			},
+		}
+
+		if parameterPrefix != "" {
+			if useGoTemplate {
+				params[parameterPrefix] = map[string]any{"generator": generatorInfo}
+			} else {
+				params[parameterPrefix+".generator"] = generatorInfo
+			}
+		} else {
+			params["generator"] = generatorInfo
 		}
 
 		err := appendTemplatedValues(appSetGenerator.Plugin.Values, params, appSet.Spec.GoTemplate, appSet.Spec.GoTemplateOptions)
