@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -835,7 +836,7 @@ func TestPluginGenerateParamsWithParameterPrefix(t *testing.T) {
 		conflictFound := false
 		for k, v := range results2[0] {
 			if existing, exists := combined[k]; exists {
-				if fmt.Sprintf("%v", existing) != fmt.Sprintf("%v", v) {
+				if !reflect.DeepEqual(existing, v) {
 					conflictFound = true
 					break
 				}
