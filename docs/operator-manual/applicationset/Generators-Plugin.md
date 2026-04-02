@@ -353,3 +353,100 @@ Then,
 ```
 
 In this example, by combining the two, you ensure that one or more pull requests are available and that the generated tag has been properly generated. This wouldn't have been possible with just a commit hash because a hash alone does not certify the success of the build.
+
+## Using two Plugin generators in matrix/merge with `parameterPrefix`
+
+When combining two Plugin generators inside a `matrix` or `merge` generator, both generators produce a `generator` key in their output. This causes a conflict:
+
+```
+failed to combine string maps ... found duplicate key generator with different value
+```
+
+To avoid this, set a unique `parameterPrefix` on each Plugin generator. This namespaces the reserved `generator` key (and in GoTemplate mode, the entire generator metadata) under the specified prefix.
+
+### Flat (non-GoTemplate) mode
+
+With `parameterPrefix: envPlugin`, the key `generator` becomes `envPlugin.generator`. With `parameterPrefix: tagPlugin`, the key becomes `tagPlugin.generator`. The two keys no longer conflict.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: dual-plugin-matrix
+spec:
+  generators:
+    - matrix:
+        generators:
+          - plugin:
+              configMapRef:
+                name: env-plugin-cm
+              input:
+                parameters:
+                  configMap: "testing-stands-branches"
+              parameterPrefix: envPlugin
+          - plugin:
+              configMapRef:
+                name: tag-plugin-cm
+              input:
+                parameters:
+                  configMap: "container-tags"
+              parameterPrefix: tagPlugin
+  template:
+    metadata:
+      name: "app-{{envPlugin.generator.input.parameters.configMap}}-{{tagPlugin.generator.input.parameters.configMap}}"
+    spec:
+      project: default
+      source:
+        repoURL: "https://github.com/myorg/myrepo.git"
+        targetRevision: HEAD
+        path: charts/my-chart
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: default
+```
+
+### GoTemplate mode
+
+In GoTemplate mode, `parameterPrefix: envPlugin` nests the entire generator metadata under the `.envPlugin` key (as `.envPlugin.generator.input.parameters`), while `parameterPrefix: tagPlugin` nests under `.tagPlugin`.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: dual-plugin-matrix-gotemplate
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - matrix:
+        generators:
+          - plugin:
+              configMapRef:
+                name: env-plugin-cm
+              input:
+                parameters:
+                  configMap: "testing-stands-branches"
+              parameterPrefix: envPlugin
+          - plugin:
+              configMapRef:
+                name: tag-plugin-cm
+              input:
+                parameters:
+                  configMap: "container-tags"
+              parameterPrefix: tagPlugin
+  template:
+    metadata:
+      name: "app-{{index .envPlugin.generator.input.parameters \"configMap\"}}-{{index .tagPlugin.generator.input.parameters \"configMap\"}}"
+    spec:
+      project: default
+      source:
+        repoURL: "https://github.com/myorg/myrepo.git"
+        targetRevision: HEAD
+        path: charts/my-chart
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: default
+```
+
+> [!NOTE]
+> When `parameterPrefix` is **not** set, the existing behavior is preserved for full backward compatibility.

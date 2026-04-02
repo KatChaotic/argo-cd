@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -634,7 +635,8 @@ func TestPluginGenerateParams(t *testing.T) {
 					Input: argoprojiov1alpha1.PluginInput{
 						Parameters: testCase.inputParameters,
 					},
-					Values: testCase.values,
+					Values:          testCase.values,
+					ParameterPrefix: "",
 				},
 			}
 
@@ -692,4 +694,157 @@ func TestPluginGenerateParams(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPluginGenerateParamsWithParameterPrefix(t *testing.T) {
+	baseConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "plugin-cm",
+			Namespace: "default",
+		},
+		Data: map[string]string{
+			"baseUrl": "http://127.0.0.1",
+			"token":   "$plugin.token",
+		},
+	}
+	baseSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "argocd-secret",
+			Namespace: "default",
+		},
+		Data: map[string][]byte{
+			"plugin.token": []byte("my-secret"),
+		},
+	}
+	pluginOutput := []byte(`{"output": {"parameters": [{"key1": "val1", "key2": "val2"}]}}`)
+
+	inputParams := map[string]apiextensionsv1.JSON{
+		"pkey1": {Raw: []byte(`"val1"`)},
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(pluginOutput)
+	})
+	fakeServer := httptest.NewServer(handler)
+	defer fakeServer.Close()
+
+	baseConfigMap.Data["baseUrl"] = fakeServer.URL
+
+	fakeClient := fake.NewClientBuilder().WithObjects(baseConfigMap, baseSecret).Build()
+	pluginGenerator := NewPluginGenerator(fakeClient, "default")
+
+	t.Run("flat mode with parameterPrefix", func(t *testing.T) {
+		generatorConfig := argoprojiov1alpha1.ApplicationSetGenerator{
+			Plugin: &argoprojiov1alpha1.PluginGenerator{
+				ConfigMapRef:    argoprojiov1alpha1.PluginConfigMapRef{Name: "plugin-cm"},
+				Input:           argoprojiov1alpha1.PluginInput{Parameters: inputParams},
+				ParameterPrefix: "envPlugin",
+			},
+		}
+		appSet := argoprojiov1alpha1.ApplicationSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "set"},
+			Spec:       argoprojiov1alpha1.ApplicationSetSpec{GoTemplate: false},
+		}
+
+		got, err := pluginGenerator.GenerateParams(&generatorConfig, &appSet, nil)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+
+		// The generator info should be under "envPlugin.generator", not "generator"
+		_, hasOldKey := got[0]["generator"]
+		_, hasNewKey := got[0]["envPlugin.generator"]
+		assert.False(t, hasOldKey, "old 'generator' key should not exist when parameterPrefix is set")
+		assert.True(t, hasNewKey, "'envPlugin.generator' key should exist when parameterPrefix is set")
+		assert.Equal(t, "val1", got[0]["key1"])
+	})
+
+	t.Run("gotemplate mode with parameterPrefix", func(t *testing.T) {
+		generatorConfig := argoprojiov1alpha1.ApplicationSetGenerator{
+			Plugin: &argoprojiov1alpha1.PluginGenerator{
+				ConfigMapRef:    argoprojiov1alpha1.PluginConfigMapRef{Name: "plugin-cm"},
+				Input:           argoprojiov1alpha1.PluginInput{Parameters: inputParams},
+				ParameterPrefix: "tagPlugin",
+			},
+		}
+		appSet := argoprojiov1alpha1.ApplicationSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "set"},
+			Spec:       argoprojiov1alpha1.ApplicationSetSpec{GoTemplate: true},
+		}
+
+		got, err := pluginGenerator.GenerateParams(&generatorConfig, &appSet, nil)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+
+		// The generator info should be nested under "tagPlugin" key, not top-level "generator"
+		_, hasOldKey := got[0]["generator"]
+		prefixed, hasNewKey := got[0]["tagPlugin"]
+		assert.False(t, hasOldKey, "old 'generator' key should not exist when parameterPrefix is set")
+		assert.True(t, hasNewKey, "'tagPlugin' key should exist when parameterPrefix is set")
+
+		prefixedMap, ok := prefixed.(map[string]any)
+		require.True(t, ok)
+		_, hasGeneratorUnderPrefix := prefixedMap["generator"]
+		assert.True(t, hasGeneratorUnderPrefix, "'generator' key should be nested under the prefix")
+	})
+
+	t.Run("two plugins with different prefixes produce no duplicate key conflict", func(t *testing.T) {
+		params1 := map[string]apiextensionsv1.JSON{
+			"env": {Raw: []byte(`"staging"`)},
+		}
+		params2 := map[string]apiextensionsv1.JSON{
+			"tag": {Raw: []byte(`"v1.2.3"`)},
+		}
+
+		gen1 := &PluginGenerator{client: fakeClient, namespace: "default"}
+		gen2 := &PluginGenerator{client: fakeClient, namespace: "default"}
+
+		appSet := &argoprojiov1alpha1.ApplicationSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "set"},
+			Spec:       argoprojiov1alpha1.ApplicationSetSpec{GoTemplate: false},
+		}
+
+		appSetGen1 := &argoprojiov1alpha1.ApplicationSetGenerator{
+			Plugin: &argoprojiov1alpha1.PluginGenerator{
+				ConfigMapRef:    argoprojiov1alpha1.PluginConfigMapRef{Name: "plugin-cm"},
+				Input:           argoprojiov1alpha1.PluginInput{Parameters: params1},
+				ParameterPrefix: "envPlugin",
+			},
+		}
+		appSetGen2 := &argoprojiov1alpha1.ApplicationSetGenerator{
+			Plugin: &argoprojiov1alpha1.PluginGenerator{
+				ConfigMapRef:    argoprojiov1alpha1.PluginConfigMapRef{Name: "plugin-cm"},
+				Input:           argoprojiov1alpha1.PluginInput{Parameters: params2},
+				ParameterPrefix: "tagPlugin",
+			},
+		}
+
+		results1, err := gen1.GenerateParams(appSetGen1, appSet, nil)
+		require.NoError(t, err)
+		require.Len(t, results1, 1)
+
+		results2, err := gen2.GenerateParams(appSetGen2, appSet, nil)
+		require.NoError(t, err)
+		require.Len(t, results2, 1)
+
+		// Simulate what matrix/merge does: combine the two param sets
+		combined := map[string]any{}
+		for k, v := range results1[0] {
+			combined[k] = v
+		}
+		// Should not conflict since keys are different (envPlugin.generator vs tagPlugin.generator)
+		conflictFound := false
+		for k, v := range results2[0] {
+			if existing, exists := combined[k]; exists {
+				if !reflect.DeepEqual(existing, v) {
+					conflictFound = true
+					break
+				}
+			}
+			combined[k] = v
+		}
+		assert.False(t, conflictFound, "two plugin generators with different parameterPrefix values should not produce duplicate key conflicts")
+		assert.Contains(t, combined, "envPlugin.generator")
+		assert.Contains(t, combined, "tagPlugin.generator")
+	})
 }
